@@ -1,24 +1,23 @@
-// EMBERFALL v3 — sound.
-// Every sound is synthesized live with WebAudio: no audio files, no network.
-// The context is created lazily on the first user gesture; if audio is
-// unavailable the game simply plays silent.
+// EMBERFALL v3 — synthesized sound (fresh rewrite).
+// Every sound is built live with WebAudio oscillators and filtered noise:
+// no audio files, no network. The context is created lazily on the first
+// user gesture (ensureSound) so autoplay policies never block the game.
 
 let ctx = null;
 let master = null;
 let muted = false;
 
 export function ensureSound() {
-  if (ctx) {
-    if (ctx.state === 'suspended') ctx.resume();
-    return;
-  }
   try {
-    const Ctor = window.AudioContext || window.webkitAudioContext;
-    if (!Ctor) return;
-    ctx = new Ctor();
-    master = ctx.createGain();
-    master.gain.value = 0.3;
-    master.connect(ctx.destination);
+    if (!ctx) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      ctx = new AC();
+      master = ctx.createGain();
+      master.gain.value = 0.5;
+      master.connect(ctx.destination);
+    }
+    if (ctx.state === 'suspended') void ctx.resume();
   } catch (_err) {
     ctx = null;
   }
@@ -26,117 +25,102 @@ export function ensureSound() {
 
 export function toggleMute() {
   muted = !muted;
-  if (master) master.gain.value = muted ? 0 : 0.3;
+  if (master) master.gain.value = muted ? 0 : 0.5;
   return muted;
 }
 
-export function isMuted() {
-  return muted;
+function ready() {
+  return ctx && !muted && ctx.state === 'running';
 }
 
-function tone(f0, f1, dur, type, vol) {
-  if (!ctx || muted) return;
-  try {
-    const now = ctx.currentTime;
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = type;
-    osc.frequency.setValueAtTime(Math.max(1, f0), now);
-    osc.frequency.exponentialRampToValueAtTime(Math.max(1, f1), now + dur);
-    gain.gain.setValueAtTime(vol, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + dur);
-    osc.connect(gain);
-    gain.connect(master);
-    osc.start(now);
-    osc.stop(now + dur + 0.02);
-  } catch (_err) {
-    // Sound is cosmetic; never break the loop over it.
-  }
+// One oscillator note with a fast attack and an exponential decay.
+function note(freq, dur, type, vol, slideTo, delay) {
+  if (!ready()) return;
+  const t0 = ctx.currentTime + (delay || 0);
+  const osc = ctx.createOscillator();
+  const gain = ctx.createGain();
+  osc.type = type || 'sine';
+  osc.frequency.setValueAtTime(freq, t0);
+  if (slideTo) osc.frequency.exponentialRampToValueAtTime(Math.max(20, slideTo), t0 + dur);
+  gain.gain.setValueAtTime(0.0001, t0);
+  gain.gain.exponentialRampToValueAtTime(vol, t0 + 0.012);
+  gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+  osc.connect(gain);
+  gain.connect(master);
+  osc.start(t0);
+  osc.stop(t0 + dur + 0.05);
 }
 
-function burstNoise(dur, vol, cutoff) {
-  if (!ctx || muted) return;
-  try {
-    const now = ctx.currentTime;
-    const len = Math.floor(ctx.sampleRate * dur);
-    const buf = ctx.createBuffer(1, len, ctx.sampleRate);
-    const data = buf.getChannelData(0);
-    for (let i = 0; i < len; i++) data[i] = (Math.random() * 2 - 1) * (1 - i / len);
-    const src = ctx.createBufferSource();
-    src.buffer = buf;
-    const filt = ctx.createBiquadFilter();
-    filt.type = 'lowpass';
-    filt.frequency.value = cutoff;
-    const gain = ctx.createGain();
-    gain.gain.setValueAtTime(vol, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + dur);
-    src.connect(filt);
-    filt.connect(gain);
-    gain.connect(master);
-    src.start(now);
-  } catch (_err) {
-    // Sound is cosmetic; never break the loop over it.
-  }
+// A short burst of white noise through a low-pass filter.
+function thud(dur, vol, cutoff) {
+  if (!ready()) return;
+  const t0 = ctx.currentTime;
+  const len = Math.max(1, Math.floor(ctx.sampleRate * dur));
+  const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+  const data = buf.getChannelData(0);
+  for (let i = 0; i < len; i++) data[i] = (Math.random() * 2 - 1) * (1 - i / len);
+  const src = ctx.createBufferSource();
+  src.buffer = buf;
+  const filter = ctx.createBiquadFilter();
+  filter.type = 'lowpass';
+  filter.frequency.value = cutoff || 900;
+  const gain = ctx.createGain();
+  gain.gain.setValueAtTime(vol, t0);
+  gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+  src.connect(filter);
+  filter.connect(gain);
+  gain.connect(master);
+  src.start(t0);
 }
 
-export function playShot() {
-  tone(880, 320, 0.07, 'square', 0.09);
-}
-
-export function playPop(kind) {
-  if (kind === 'pyre') {
-    burstNoise(0.5, 0.32, 700);
-    tone(140, 30, 0.5, 'sawtooth', 0.24);
-  } else if (kind === 'brute') {
-    burstNoise(0.35, 0.3, 900);
-    tone(180, 40, 0.3, 'sawtooth', 0.2);
-  } else if (kind === 'splitter') {
-    burstNoise(0.22, 0.22, 1300);
-    tone(520, 130, 0.18, 'triangle', 0.17);
-    tone(780, 200, 0.14, 'triangle', 0.12);
-  } else if (kind === 'dart') {
-    tone(980, 420, 0.08, 'square', 0.11);
-  } else if (kind === 'wisp') {
-    burstNoise(0.18, 0.2, 1600);
-    tone(420, 90, 0.16, 'triangle', 0.16);
-  } else {
-    tone(660, 180, 0.1, 'triangle', 0.14);
-  }
+export function playShoot() {
+  note(920, 0.07, 'square', 0.055, 540);
 }
 
 export function playHit() {
-  burstNoise(0.4, 0.34, 700);
-  tone(120, 45, 0.4, 'sawtooth', 0.26);
+  thud(0.06, 0.10, 1400);
+  note(240, 0.05, 'triangle', 0.06, 170);
 }
 
-export function playPickup(kind) {
-  if (kind === 'heart') {
-    tone(523, 523, 0.09, 'sine', 0.18);
-    setTimeout(() => tone(784, 784, 0.14, 'sine', 0.18), 90);
-  } else {
-    tone(520, 1040, 0.16, 'sine', 0.18);
-  }
+// Pitch follows the victim's size: small embers pop high, the Lord booms.
+const KILL_PITCH = { ember: 660, dart: 740, wisp: 520, splitter: 430, brute: 300, pyre: 140 };
+
+export function playKill(kind) {
+  const base = KILL_PITCH[kind] || 520;
+  note(base, 0.16, 'sawtooth', 0.09, base * 0.45);
+  note(base * 1.5, 0.12, 'triangle', 0.07, base * 0.8);
+  thud(0.12, 0.12, 1100);
+}
+
+export function playPickup() {
+  note(523, 0.09, 'sine', 0.11);
+  note(659, 0.09, 'sine', 0.11, undefined, 0.07);
+  note(784, 0.16, 'sine', 0.12, undefined, 0.14);
+}
+
+export function playHurt() {
+  note(120, 0.32, 'sawtooth', 0.16, 52);
+  thud(0.28, 0.20, 500);
 }
 
 export function playHorn() {
-  tone(196, 392, 0.45, 'triangle', 0.2);
-  setTimeout(() => tone(262, 523, 0.4, 'triangle', 0.16), 160);
+  note(196, 0.28, 'triangle', 0.13);
+  note(294, 0.42, 'triangle', 0.13, undefined, 0.22);
 }
 
 export function playBossHorn() {
-  tone(98, 196, 0.6, 'sawtooth', 0.22);
-  setTimeout(() => tone(147, 294, 0.55, 'sawtooth', 0.2), 220);
-  setTimeout(() => tone(196, 392, 0.5, 'sawtooth', 0.18), 440);
+  note(65, 0.9, 'sawtooth', 0.16, 49);
+  note(98, 0.9, 'sawtooth', 0.10, 73, 0.08);
+  thud(0.8, 0.10, 300);
 }
 
-export function playBossDown() {
-  tone(392, 784, 0.3, 'triangle', 0.2);
-  setTimeout(() => tone(523, 1046, 0.3, 'triangle', 0.2), 180);
-  setTimeout(() => tone(659, 1318, 0.4, 'triangle', 0.2), 360);
+export function playWaveClear() {
+  const steps = [523, 659, 784, 1047];
+  steps.forEach((freq, i) => note(freq, 0.14, 'sine', 0.11, undefined, i * 0.08));
 }
 
 export function playGameOver() {
-  tone(392, 392, 0.25, 'triangle', 0.2);
-  setTimeout(() => tone(311, 311, 0.25, 'triangle', 0.2), 260);
-  setTimeout(() => tone(233, 110, 0.7, 'triangle', 0.22), 520);
+  const steps = [392, 330, 262, 196];
+  steps.forEach((freq, i) => note(freq, 0.34, 'triangle', 0.13, undefined, i * 0.22));
+  thud(0.9, 0.08, 240);
 }
